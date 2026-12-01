@@ -36,3 +36,21 @@ test('missing headless anchors abort both the rewrite and the directory build', 
   await writeFile(join(root, 'cli.js'), 'export {};');
   await assert.rejects(patchSplitEsm({ extractDir: root, entryPath: join(root, 'cli.js') }), /E9: expected one headless channel handler patch, patched 0/);
 });
+
+test('headless reconnect forwards the client lookup added in 2.1.333', async () => {
+  const source = fixture
+    .replace('wire(client, queue) {', 'wire(client, queue, allClients) {')
+    .replace('queue.push(client);', 'queue.push(allClients().find(row => row === client));')
+    .replace('client => wire(client, queue)', 'client => wire(client, queue, allClients)')
+    .replace('  const coordinator', '  const allClients = () => getState().mcp.clients;\n  const coordinator');
+  const patched = patchHeadlessChannelHandlers(source);
+  const { engine } = await import('data:text/javascript,' + encodeURIComponent(patched.code));
+  const state = { mcp: { clients: [] } };
+  let changed;
+  const queued = [];
+  engine(() => state, fn => { changed = fn; }, queued);
+  const client = { type: 'connected' };
+  state.mcp.clients = [client];
+  changed();
+  assert.deepEqual(queued, [client]);
+});

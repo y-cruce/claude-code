@@ -444,10 +444,12 @@ export function patchHeadlessChannelHandlers(code) {
   });
   const registrations = properties.filter(({ node }) => {
     const value = node.value;
-    return value.type === 'ArrowFunctionExpression' && value.params.length === 1 &&
-      value.body.type === 'CallExpression' && handlers.has(value.body.callee.name) &&
-      value.body.arguments.length === 2 && value.body.arguments[0].name === value.params[0].name &&
-      value.body.arguments[1].type === 'Identifier';
+    if (value.type !== 'ArrowFunctionExpression' || value.params.length !== 1 ||
+        value.body.type !== 'CallExpression' || !handlers.has(value.body.callee.name)) return false;
+    const args = value.body.arguments;
+    // 2.1.333 also passes a function that returns the current MCP clients.
+    return (args.length === 2 || args.length === 3) && args.every(arg => arg.type === 'Identifier') &&
+      args[0].name === value.params[0].name;
   });
   if (handlers.size !== 1 || handlers.has(undefined) || registrations.length !== 1) {
     throw new Error('E9: expected one headless registerChannelHandler anchor');
@@ -476,7 +478,8 @@ export function patchHeadlessChannelHandlers(code) {
   if (matches.length !== 1) throw new Error(`E9: expected one headless MCP clients-change callback, found ${matches.length}`);
   const { body, rows } = matches[0];
   const call = registration.node.value.body;
-  const insert = `;${rows}.forEach((__ccChannelClient)=>${call.callee.name}(__ccChannelClient,${call.arguments[1].name}));`;
+  const args = ['__ccChannelClient', ...call.arguments.slice(1).map(arg => arg.name)];
+  const insert = `;${rows}.forEach((__ccChannelClient)=>${call.callee.name}(${args.join(',')}));`;
   code = code.slice(0, body.end - 1) + insert + code.slice(body.end - 1);
   return { code, patched: 1 };
 }
