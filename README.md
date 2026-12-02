@@ -69,6 +69,7 @@ Split builds are patched directory-wide by `scripts/esm-split-patch.mjs`:
 | E10 | Background sessions merge `CC_FORK_CHANNELS` into the normal `--channels` list, removing duplicates in order. AST anchors derive the channel bindings; missing, ambiguous or non-`let` bindings fail the build |
 | E11 | `CLAUDE_CODE_NODE_UNSAFE_CODE_MODE=1` lets Node pass the Code Mode admission (`"runtime"`, E11a) and engine (`"not_bun"`, E11b) guards. As of 2.1.334 it also covers the three Bun checks for mode availability, engine priming, and the mode-switch notice. The build requires exactly one match for each applicable AST anchor. The P6 polyfill's `Bun.Transpiler({replMode:true})` produces the REPL envelope the tool expects. See [Code Mode on Node](#code-mode-on-node-unsafe) |
 | E12 | AST-only specifier rewrite redirects `node-fetch` imports/`require()` to the bundled `node-fetch-compat.mjs` shim (backed by `globalThis.fetch`, without touching string literals). AST rewriting also maps `import.meta.dir` → `dirname` and `import.meta.path` → `filename`, and a tree-wide guard fails the build if any unknown Bun-only `import.meta.*` property remains |
+| E13 | Restores Dynamic Workflows on Node by allowing it through the four Workflow-specific runtime checks in 2.1.334+. Each AST anchor must match exactly once and resolve to the same Bun detector. |
 
 Set `CC_FORK_CHANNELS` in the `env` object of `~/.claude/settings.json`, for example `"env": { "CC_FORK_CHANNELS": "plugin:my-notifier@my-marketplace" }`, to enable default channels only for background sessions.
 Entries use the same format as `--channels`, separated by commas or whitespace; the existing channel policy and plugin allowlist checks still apply.
@@ -107,6 +108,10 @@ Code Mode replaces the ordinary tools with a REPL tool: the model writes JavaScr
 ```bash
 CLAUDE_CODE_NODE_UNSAFE_CODE_MODE=1 CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 anthropic-cc
 ```
+
+## Dynamic Workflows on Node
+
+Node supports Dynamic Workflows by default, subject to the account rollout and plan defaults. `enableWorkflows`, `disableWorkflows`, `CLAUDE_CODE_DISABLE_WORKFLOWS`, organization policy, and per-run approval still apply. Node's `vm` is not a security boundary. Review Workflow scripts before approving them.
 
 ## Search tools
 

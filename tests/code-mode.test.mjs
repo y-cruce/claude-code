@@ -10,10 +10,15 @@ import { patchSplitEsm } from '../scripts/esm-split-patch.mjs';
 
 const { replTransform } = createRequire(import.meta.url)('../templates/bun-transpiler-compat.cjs');
 
-test('E11 requires all three Code Mode runtime checks on 2.1.334', async t => {
+test('E11 and E13 require each runtime check on 2.1.334', async t => {
   const fixture = await readFile(new URL('./fixtures/headless-channel.js', import.meta.url), 'utf8');
   const modeSwitch = 'function notice(){return enabled()&&isBun()&&networkLocked()&&engineOk()}';
-  for (const [name, code] of [['all anchors', modeSwitch], ['missing anchor', '']]) {
+  const compile = 'function compile(){if(!runtime())return metric("workflow_compile","unsupported_runtime"),{ok:false}}';
+  for (const [name, mode, workflow, error] of [
+    ['all anchors', modeSwitch, compile],
+    ['missing Code Mode anchor', '', compile, /E11: expected one Code Mode runtime check each/],
+    ['missing Workflow anchor', modeSwitch, '', /E13: expected one Workflow runtime check per site/],
+  ]) {
     await t.test(name, async t => {
       const extractDir = await mkdtemp(join(tmpdir(), 'cc-code-mode-'));
       t.after(() => rm(extractDir, { recursive: true, force: true }));
@@ -24,13 +29,23 @@ test('E11 requires all three Code Mode runtime checks on 2.1.334', async t => {
         function prime(){if(enabled()){if(isBun()&&check())return doesEngineResultHold(engineCheckResult())}}
         function engineOk(){return 'primeReplEngineCheck'}
         function networkLocked(){return state().commandNetworkListsOffered}
-        ${code}
+        function admit(){if(!isBun())return 'unsupported_runtime'}
+        function warmup(){if(!isBun()||disabled())return true;return !flag('tengu_workflows_enabled')}
+        function available(){if(!isBun())return {available:false,defaultOn:false};return flag('tengu_workflows_enabled')}
+        ${mode}
         ${fixture}`);
+      const compilerPath = join(extractDir, 'compiler.js');
+      await writeFile(compilerPath, `import { runtime } from './runtime.js'; ${workflow}`);
+      await writeFile(join(extractDir, 'runtime.js'), 'function runtime(){return process.versions?.bun!==void 0} export {runtime};');
       const patch = patchSplitEsm({ extractDir, entryPath });
-      if (!code) return assert.rejects(patch, /E11: expected one Code Mode runtime check each/);
-      assert.deepEqual((await patch).codeModeRuntime, { active: 1, prime: 1, switch: 1 });
+      if (error) return assert.rejects(patch, error);
+      const stats = await patch;
+      assert.deepEqual(stats.codeModeRuntime, { active: 1, prime: 1, switch: 1 });
+      assert.deepEqual(stats.workflowRuntime, { admission: 1, warmup: 1, availability: 1, compile: 1 });
       const patched = await readFile(entryPath, 'utf8');
-      assert.equal(patched.match(/isBun\(\)\|\|typeof process\.versions\.bun/g)?.length, 3);
+      assert.equal(patched.match(/isBun\(\)\|\|typeof process\.versions\.bun!=="string"&&/g)?.length, 3);
+      assert.equal(patched.match(/isBun\(\)\|\|typeof process\.versions\.bun!=="string"\)/g)?.length, 3);
+      assert.match(await readFile(compilerPath, 'utf8'), /runtime\(\)\|\|typeof process\.versions\.bun!=="string"\)/);
     });
   }
 });

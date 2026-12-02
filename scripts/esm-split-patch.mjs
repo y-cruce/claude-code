@@ -596,6 +596,16 @@ function returnsLiteral(node, value) {
     node.test.type === 'UnaryExpression' && node.test.operator === '!' &&
     node.test.argument.type === 'CallExpression' && node.test.argument.arguments.length === 0;
 }
+
+function wrapRuntimeCall(edits, call, condition) {
+  edits.push({ at: call.start, text: '(' }, { at: call.end, text: `||${condition})` });
+}
+
+function applyInsertions(code, edits) {
+  for (const { at, text } of edits.sort((a, b) => b.at - a.at)) code = code.slice(0, at) + text + code.slice(at);
+  return code;
+}
+
 export function patchNodeCodeMode(code, requireRuntimeChecks) {
   const admission = code.includes(CODE_MODE_ENV) && code.includes('"runtime"');
   const engine = code.includes(ENGINE_CHECK);
@@ -604,9 +614,7 @@ export function patchNodeCodeMode(code, requireRuntimeChecks) {
   if (!admission && !engine && !runtime) return { code, admission: 0, engine: 0, runtimeChecks };
   const ast = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
   const edits = [];
-  const allowNodeOptIn = call => {
-    edits.push({ at: call.start, text: '(' }, { at: call.end, text: `||${CODE_MODE_OPT_IN})` });
-  };
+  const allowNodeOptIn = call => wrapRuntimeCall(edits, call, CODE_MODE_OPT_IN);
   let admissions = 0, engines = 0;
   (function visit(node) {
     // E11a: if(!z())return"runtime" -> if(!(z()||opt-in))return"runtime"
@@ -632,8 +640,70 @@ export function patchNodeCodeMode(code, requireRuntimeChecks) {
       for (const call of calls[site]) allowNodeOptIn(call);
     }
   }
-  for (const { at, text } of edits.sort((a, b) => b.at - a.at)) code = code.slice(0, at) + text + code.slice(at);
-  return { code, admission: admissions, engine: engines, runtimeChecks };
+  return { code: applyInsertions(code, edits), admission: admissions, engine: engines, runtimeChecks };
+}
+
+// E13: Restore Workflow admission on Node while keeping the shared VM's real-runtime checks.
+function patchNodeWorkflow(code, file, counts, bindings) {
+  const settings = code.includes('tengu_workflows_enabled');
+  const compiler = code.includes('workflow_compile') && code.includes('unsupported_runtime');
+  if (!settings && !compiler) return code;
+  const { body } = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+  const imports = new Map();
+  for (const node of body.filter(node => node.type === 'ImportDeclaration')) {
+    for (const specifier of node.specifiers.filter(specifier => specifier.type === 'ImportSpecifier')) {
+      imports.set(specifier.local.name, { file: join(dirname(file), node.source.value), name: specifier.imported.name });
+    }
+  }
+  const edits = [];
+  const localBindings = new Set();
+  for (const fn of body.filter(node => node.type === 'FunctionDeclaration')) {
+    const [guard] = fn.body.body;
+    if (guard?.type !== 'IfStatement' || guard.consequent.type !== 'ReturnStatement') continue;
+    const returned = guard.consequent.argument;
+    const test = guard.test;
+    let bunCheck = test;
+    while (bunCheck.type === 'LogicalExpression' && bunCheck.operator === '||') bunCheck = bunCheck.left;
+    const call = bunCheck.argument;
+    if (bunCheck.operator !== '!' || call?.type !== 'CallExpression' || call.arguments.length !== 0 ||
+        !imports.has(call.callee.name)) continue;
+    const rest = code.slice(guard.end, fn.end);
+    let site;
+    if (settings && returnsLiteral(guard, 'unsupported_runtime')) site = 'admission';
+    if (settings && test !== bunCheck && ['!0', 'true'].includes(code.slice(returned?.start, returned?.end)) &&
+        rest.includes('tengu_workflows_enabled')) site = 'warmup';
+    if (settings && test === bunCheck && returned?.type === 'ObjectExpression' &&
+        ['available', 'defaultOn'].every(key => returned.properties.some(prop => prop.key?.name === key &&
+          ['!1', 'false'].includes(code.slice(prop.value.start, prop.value.end)))) &&
+        rest.includes('tengu_workflows_enabled')) site = 'availability';
+    if (compiler && test === bunCheck && returned?.type === 'SequenceExpression' &&
+        returned.expressions[0]?.arguments?.[0]?.value === 'workflow_compile' &&
+        returned.expressions[0].arguments[1]?.value === 'unsupported_runtime' &&
+        returned.expressions.at(-1).type === 'ObjectExpression') site = 'compile';
+    if (!site) continue;
+    counts[site]++;
+    localBindings.add(call.callee.name);
+    const binding = imports.get(call.callee.name);
+    bindings.set(JSON.stringify(binding), binding);
+    wrapRuntimeCall(edits, call, 'typeof process.versions.bun!=="string"');
+  }
+  if (localBindings.size > 1) throw new Error('E13: Workflow runtime calls must share one import binding per module');
+  return applyInsertions(code, edits);
+}
+
+async function verifyWorkflowRuntimeBinding(bindings) {
+  if (bindings.size !== 1) throw new Error('E13: Workflow runtime checks must resolve to one Bun detector');
+  const [{ file, name }] = bindings.values();
+  const code = await readFile(file, 'utf8');
+  const { body } = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+  const local = body.flatMap(node => node.type === 'ExportNamedDeclaration' && !node.source ? node.specifiers : [])
+    .find(specifier => specifier.exported.name === name)?.local.name;
+  const detector = body.find(node => node.type === 'FunctionDeclaration' && node.id.name === local);
+  const result = detector?.body.body[0];
+  if (detector?.body.body.length !== 1 || result?.type !== 'ReturnStatement' ||
+      !/^process\.versions\?\.bun\s*!==\s*void\s+0$/.test(code.slice(result.argument?.start, result.argument?.end))) {
+    throw new Error('E13: Workflow runtime checks must import the Bun runtime detector');
+  }
 }
 
 // E12: Bun resolves `node-fetch` to a built-in; Node has no such package.
@@ -685,6 +755,8 @@ export async function patchSplitEsm({ extractDir, entryPath }) {
   const requireRuntimeChecks = semver.valid(version) !== null && semver.gte(version, '2.1.334');
   const stats = { files: files.length, specifiers: 0, literals: 0, metaRequire: 0, metaDir: 0, builtinHooks: 0, hoisted: 0, hooksWorkers: 0, pluginTestMarkers: 0, pluginTests: 0, nodeFetch: 0, vmGuards: 0, vmGuardFiles: 0, headlessChannels: 0, backgroundChannels: 0, codeModeFiles: 0, codeModeAdmission: 0, codeModeEngine: 0, ast: {} };
   stats.codeModeRuntime = { active: 0, prime: 0, switch: 0 };
+  stats.workflowRuntime = { admission: 0, warmup: 0, availability: 0, compile: 0 };
+  const workflowBindings = new Map();
   const bunOnly = [];
 
   for (const file of files) {
@@ -729,6 +801,7 @@ export async function patchSplitEsm({ extractDir, entryPath }) {
     stats.codeModeAdmission += codeMode.admission;
     stats.codeModeEngine += codeMode.engine;
     for (const site of CODE_MODE_RUNTIME_SITES) stats.codeModeRuntime[site] += codeMode.runtimeChecks[site];
+    if (requireRuntimeChecks) code = patchNodeWorkflow(code, file, stats.workflowRuntime, workflowBindings);
 
     if (code.includes(CHANNEL_RECONNECT)) {
       const channel = patchHeadlessChannelHandlers(code);
@@ -801,6 +874,12 @@ export async function patchSplitEsm({ extractDir, entryPath }) {
   }
   if (requireRuntimeChecks && CODE_MODE_RUNTIME_SITES.some(site => stats.codeModeRuntime[site] !== 1)) {
     throw new Error(`E11: expected one Code Mode runtime check each for active, prime and switch, patched ${JSON.stringify(stats.codeModeRuntime)}`);
+  }
+  if (requireRuntimeChecks) {
+    if (Object.values(stats.workflowRuntime).some(count => count !== 1)) {
+      throw new Error(`E13: expected one Workflow runtime check per site, patched ${JSON.stringify(stats.workflowRuntime)}`);
+    }
+    await verifyWorkflowRuntimeBinding(workflowBindings);
   }
 
   if (stats.headlessChannels !== 1) {
