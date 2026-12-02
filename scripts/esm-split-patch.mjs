@@ -4,6 +4,7 @@ import { join, dirname, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as acorn from 'acorn';
 import { build } from 'esbuild';
+import semver from 'semver';
 import { astPatch } from './node-compat-patch.mjs';
 import { BASE_PATH_POSIX, BASE_PATH_WINDOWS } from './bun-sea-extract.mjs';
 
@@ -545,24 +546,72 @@ export function patchBackgroundChannelDefaults(code) {
 const CODE_MODE_OPT_IN = 'typeof process.versions.bun!=="string"&&process.env.CLAUDE_CODE_NODE_UNSAFE_CODE_MODE==="1"';
 const CODE_MODE_ENV = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE';
 const ENGINE_CHECK = '"not_bun"';
+const CODE_MODE_RUNTIME_SITES = ['active', 'prime', 'switch'];
+
+function codeModeRuntimeCalls(code, ast) {
+  const calls = { active: [], prime: [], switch: [] };
+  const imports = new Set(ast.body.filter(node => node.type === 'ImportDeclaration')
+    .flatMap(node => node.specifiers.filter(specifier => specifier.type === 'ImportSpecifier')
+      .map(specifier => specifier.local.name)));
+  const functions = ast.body.filter(node => node.type === 'FunctionDeclaration');
+  const source = node => code.slice(node.start, node.end);
+  const networkGuards = new Set(functions.filter(node => source(node).includes('.commandNetworkListsOffered'))
+    .map(node => node.id.name));
+  const add = (site, call) => {
+    if (call?.type === 'CallExpression' && call.arguments.length === 0 && imports.has(call.callee.name)) {
+      calls[site].push(call);
+    }
+  };
+  for (const fn of functions) {
+    for (const statement of fn.body.body) {
+      if (statement.type === 'IfStatement' && statement.consequent.type === 'BlockStatement') {
+        for (const inner of statement.consequent.body) {
+          if (inner.type !== 'IfStatement') continue;
+          const test = inner.test;
+          if (test.operator === '||' && test.left.operator === '!' && inner.consequent.type === 'ReturnStatement' &&
+              source(fn).includes('isEngineCheckDone')) add('active', test.left.argument);
+          if (test.operator === '&&' && source(inner).includes('doesEngineResultHold') &&
+              source(inner).includes('engineCheckResult')) add('prime', test.left);
+        }
+      }
+      if (statement.type !== 'ReturnStatement') continue;
+      const operands = [];
+      let part = statement.argument;
+      while (part?.operator === '&&') {
+        operands.unshift(part.right);
+        part = part.left;
+      }
+      if (operands.some(operand => networkGuards.has(operand.callee?.name))) add('switch', operands[0]);
+    }
+  }
+  if (new Set(Object.values(calls).flat().map(call => call.callee.name)).size > 1) {
+    throw new Error('E11: Code Mode runtime calls must share one import binding');
+  }
+  return calls;
+}
+
 function returnsLiteral(node, value) {
   return node.type === 'IfStatement' && node.alternate === null && node.consequent.type === 'ReturnStatement' &&
     node.consequent.argument?.type === 'Literal' && node.consequent.argument.value === value &&
     node.test.type === 'UnaryExpression' && node.test.operator === '!' &&
     node.test.argument.type === 'CallExpression' && node.test.argument.arguments.length === 0;
 }
-export function patchNodeCodeMode(code) {
+export function patchNodeCodeMode(code, requireRuntimeChecks) {
   const admission = code.includes(CODE_MODE_ENV) && code.includes('"runtime"');
   const engine = code.includes(ENGINE_CHECK);
-  if (!admission && !engine) return { code, admission: 0, engine: 0 };
+  const runtime = requireRuntimeChecks && code.includes('primeReplEngineCheck') && code.includes('commandNetworkListsOffered');
+  const runtimeChecks = { active: 0, prime: 0, switch: 0 };
+  if (!admission && !engine && !runtime) return { code, admission: 0, engine: 0, runtimeChecks };
   const ast = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
   const edits = [];
+  const allowNodeOptIn = call => {
+    edits.push({ at: call.start, text: '(' }, { at: call.end, text: `||${CODE_MODE_OPT_IN})` });
+  };
   let admissions = 0, engines = 0;
   (function visit(node) {
     // E11a: if(!z())return"runtime" -> if(!(z()||opt-in))return"runtime"
     if (admission && returnsLiteral(node, 'runtime')) {
-      const call = node.test.argument;
-      edits.push({ at: call.start, text: '(' }, { at: call.end, text: `||${CODE_MODE_OPT_IN})` });
+      allowNodeOptIn(node.test.argument);
       admissions++;
     }
     // E11b: if(!hh())return"not_bun" -> preceded by if(opt-in)return"passed"
@@ -576,8 +625,15 @@ export function patchNodeCodeMode(code) {
       } else if (child?.type) visit(child);
     }
   })(ast);
+  if (runtime) {
+    const calls = codeModeRuntimeCalls(code, ast);
+    for (const site of CODE_MODE_RUNTIME_SITES) {
+      runtimeChecks[site] = calls[site].length;
+      for (const call of calls[site]) allowNodeOptIn(call);
+    }
+  }
   for (const { at, text } of edits.sort((a, b) => b.at - a.at)) code = code.slice(0, at) + text + code.slice(at);
-  return { code, admission: admissions, engine: engines };
+  return { code, admission: admissions, engine: engines, runtimeChecks };
 }
 
 // E12: Bun resolves `node-fetch` to a built-in; Node has no such package.
@@ -624,7 +680,11 @@ export function rewriteNodeFetch(code, prefix) {
 
 export async function patchSplitEsm({ extractDir, entryPath }) {
   const files = await listJsFiles(extractDir);
+  const entry = await readFile(entryPath, 'utf8');
+  const version = /^\/\/ Version: (\S+)$/m.exec(entry.slice(0, 1024))?.[1];
+  const requireRuntimeChecks = semver.valid(version) !== null && semver.gte(version, '2.1.334');
   const stats = { files: files.length, specifiers: 0, literals: 0, metaRequire: 0, metaDir: 0, builtinHooks: 0, hoisted: 0, hooksWorkers: 0, pluginTestMarkers: 0, pluginTests: 0, nodeFetch: 0, vmGuards: 0, vmGuardFiles: 0, headlessChannels: 0, backgroundChannels: 0, codeModeFiles: 0, codeModeAdmission: 0, codeModeEngine: 0, ast: {} };
+  stats.codeModeRuntime = { active: 0, prime: 0, switch: 0 };
   const bunOnly = [];
 
   for (const file of files) {
@@ -664,10 +724,11 @@ export async function patchSplitEsm({ extractDir, entryPath }) {
     stats.vmGuards += vmGuard.patched;
 
     if (code.includes(CODE_MODE_ENV)) stats.codeModeFiles += 1;
-    const codeMode = patchNodeCodeMode(code);
+    const codeMode = patchNodeCodeMode(code, requireRuntimeChecks);
     code = codeMode.code;
     stats.codeModeAdmission += codeMode.admission;
     stats.codeModeEngine += codeMode.engine;
+    for (const site of CODE_MODE_RUNTIME_SITES) stats.codeModeRuntime[site] += codeMode.runtimeChecks[site];
 
     if (code.includes(CHANNEL_RECONNECT)) {
       const channel = patchHeadlessChannelHandlers(code);
@@ -737,6 +798,9 @@ export async function patchSplitEsm({ extractDir, entryPath }) {
 
   if (stats.codeModeFiles > 0 && (stats.codeModeAdmission !== 1 || stats.codeModeEngine !== 1)) {
     throw new Error(`E11: expected one Code Mode runtime gate and one engine check, patched ${stats.codeModeAdmission} and ${stats.codeModeEngine}`);
+  }
+  if (requireRuntimeChecks && CODE_MODE_RUNTIME_SITES.some(site => stats.codeModeRuntime[site] !== 1)) {
+    throw new Error(`E11: expected one Code Mode runtime check each for active, prime and switch, patched ${JSON.stringify(stats.codeModeRuntime)}`);
   }
 
   if (stats.headlessChannels !== 1) {
