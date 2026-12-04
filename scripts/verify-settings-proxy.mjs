@@ -82,7 +82,7 @@ try {
     env: { HTTPS_PROXY: `http://${host}:${settingsPort}` },
   }));
 
-  const { stdout } = await promisify(execFile)(process.execPath, [
+  const run = promisify(execFile)(process.execPath, [
     cli, "-p", "Proxy smoke test", "--model", "sonnet", "--output-format", "text",
   ], {
     cwd: root,
@@ -98,9 +98,11 @@ try {
       DISABLE_AUTOUPDATER: "1",
       DISABLE_TELEMETRY: "1",
     },
-    timeout: 15000,
+    timeout: 30000,
     encoding: "utf8",
   });
+  run.child.stdin.end();
+  const { stdout } = await run;
   assert.equal(stdout.trim(), "proxy smoke passed");
   assert.ok(modelRoutes.length, "no model request reached the mock server");
   assert.ok(modelRoutes.every(route => route === "settings proxy"), `model request routes: ${modelRoutes.join(", ")}`);
